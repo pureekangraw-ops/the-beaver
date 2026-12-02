@@ -265,9 +265,21 @@ async function runViewportFlow(label, viewport) {
 async function runGuestFlow() {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, acceptDownloads: true });
   try {
-    await context.route('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit', route => route.fulfill({
+    const turnstileScript = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=beaverGuestTurnstileLoaded';
+    await context.route(url => url.href === turnstileScript, route => route.fulfill({
       contentType: 'application/javascript',
-      body: 'window.turnstile = {ready(callback){ callback(); }, render(element, options){ element.dataset.fixture = "ready"; options.callback("browser-test-verified"); return "guest"; }, remove(){}};',
+      body: `
+        window.turnstile = {
+          ready() { throw new Error('Turnstile.ready is incompatible with async loading'); },
+          render(element, options) {
+            element.dataset.fixture = 'ready';
+            options.callback('browser-test-verified');
+            return 'guest';
+          },
+          remove() {},
+        };
+        setTimeout(() => window.beaverGuestTurnstileLoaded(), 0);
+      `,
     }));
     const page = await context.newPage();
     const errors = [];
