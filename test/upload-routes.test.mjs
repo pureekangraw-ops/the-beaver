@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createUploadRoutes } from '../cloudflare/upload-routes.mjs';
+import { createHandler } from '../cloudflare/handler.mjs';
 import { signR2PutUrl } from '../cloudflare/r2-presign.mjs';
 import { createOrder, authorizeCreateSession, checkD1RateLimit } from '../cloudflare/order-store.mjs';
 
@@ -11,6 +12,20 @@ const PNG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4);
 const JPG = Uint8Array.of(255, 216, 255, 1, 2, 3);
 const ORIGIN = 'https://beaver-upload.yggmetro.com';
 const OCTORD_TOKEN = 'ci_octord_token';
+
+test('disabled customer hostname denies upload routes and shared Studio hostname keeps Access', async () => {
+  const handle = createHandler({ pages: { '/upload.html': 'upload' } });
+  const web = 'https://beaver-demo.yggmetro.com';
+  const id = 'ups_' + 'a'.repeat(32);
+  const paths = ['/u/' + id, '/api/upload-sessions/' + id, '/o/ord_demo', '/beaver-image.mjs', '/api/orders/ord_demo'];
+  const env = { BEAVER_WEB_ORIGIN: web, BEAVER_UPLOAD_ORIGIN: ORIGIN };
+  for (const path of paths) {
+    assert.equal((await handle(new Request(ORIGIN + path), env)).status, 404, path);
+  }
+  const shared = { ...env, BEAVER_UPLOAD_ORIGIN: web, BEAVER_PUBLIC_UPLOAD_ENABLED: 'true' };
+  assert.equal((await handle(new Request(web + '/u/' + id), shared)).status, 401);
+  assert.equal((await handle(new Request(ORIGIN + '/u/' + id), { ...env, BEAVER_PUBLIC_UPLOAD_ENABLED: 'true' })).status, 200);
+});
 
 class SqliteD1 {
   constructor() {

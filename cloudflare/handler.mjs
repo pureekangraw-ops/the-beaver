@@ -141,6 +141,9 @@ export function createHandler({
     const isStudioOrigin = Boolean(env?.BEAVER_WEB_ORIGIN && url.origin === env.BEAVER_WEB_ORIGIN);
     const isUploadOrigin = Boolean(env?.BEAVER_UPLOAD_ORIGIN && url.origin === env.BEAVER_UPLOAD_ORIGIN);
     if (!isStudioOrigin && !isUploadOrigin) return response(404);
+    const allowPublicUploadRoutes = isUploadOrigin && env?.BEAVER_PUBLIC_UPLOAD_ENABLED === "true"
+      && (!isStudioOrigin || env?.BEAVER_ALLOW_LOCALHOST_ORIGIN === "true" && ["localhost", "127.0.0.1"].includes(url.hostname));
+    if (!isStudioOrigin && !allowPublicUploadRoutes) return response(404);
 
     // Prevent cross-origin browser requests to API endpoints.
     const originHeader = req.headers.get("origin");
@@ -148,16 +151,10 @@ export function createHandler({
       return response(403);
     }
 
-    // Separate public/token upload origin vs Access-protected Studio origin.
-    const separatedPublicUpload = isUploadOrigin && !isStudioOrigin && env?.BEAVER_PUBLIC_UPLOAD_ENABLED === "true";
-
     // Upload session routes (token/capability protected; Access-enforced if on Access-only origin)
     const sessionPageMatch = SESSION_PATH_RE.exec(path);
     if (sessionPageMatch) {
-      if (!isUploadOrigin && !separatedPublicUpload) {
-        const access = await verifyAccessJwt(req, env);
-        if (!access.ok) return response(access.status);
-      } else if (isStudioOrigin && env?.BEAVER_PUBLIC_UPLOAD_ENABLED !== "true") {
+      if (!allowPublicUploadRoutes) {
         const access = await verifyAccessJwt(req, env);
         if (!access.ok) return response(access.status);
       }
@@ -171,7 +168,7 @@ export function createHandler({
     const readSessionMatch = READ_SESSION_RE.exec(path);
     if (readSessionMatch) {
       if (req.method !== "GET") return response(405);
-      if (isStudioOrigin && !separatedPublicUpload && env?.BEAVER_PUBLIC_UPLOAD_ENABLED !== "true") {
+      if (!allowPublicUploadRoutes) {
         const access = await verifyAccessJwt(req, env);
         if (!access.ok) return response(access.status);
       }
@@ -183,7 +180,7 @@ export function createHandler({
     const commitSessionMatch = COMMIT_SESSION_RE.exec(path);
     if (commitSessionMatch) {
       if (req.method !== "POST") return response(405);
-      if (isStudioOrigin && !separatedPublicUpload && env?.BEAVER_PUBLIC_UPLOAD_ENABLED !== "true") {
+      if (!allowPublicUploadRoutes) {
         const access = await verifyAccessJwt(req, env);
         if (!access.ok) return response(access.status);
       }
@@ -253,7 +250,6 @@ export function createHandler({
     }
 
     // Customer order review page /o/:order_id (loads shell; API calls below still require session/order token/Access)
-    const allowPublicUploadRoutes = isUploadOrigin && env?.BEAVER_PUBLIC_UPLOAD_ENABLED === "true";
     const orderPageMatch = ORDER_PAGE_RE.exec(path);
     if (orderPageMatch) {
       if (!allowPublicUploadRoutes) {
@@ -338,7 +334,8 @@ export function createHandler({
       if (raw.error) return jsonResponse(raw.error, { ok: false, error: "REQUEST_BODY_INVALID" });
       let body;
       try { body = JSON.parse(new TextDecoder().decode(raw.bytes)); } catch { return jsonResponse(400, { ok: false, error: "INVALID_JSON" }); }
-      const updated = await setOrderReviewed(env, orderId, Boolean(body?.reviewed), clock());
+      if (typeof body?.reviewed !== "boolean") return jsonResponse(400, { ok: false, error: "INVALID_REVIEW" });
+      const updated = await setOrderReviewed(env, orderId, body.reviewed, clock());
       if (!updated.ok) return jsonResponse(updated.status, { ok: false, error: updated.error });
       return jsonResponse(200, { ok: true, order: updated.order });
     }
@@ -360,7 +357,6 @@ export function createHandler({
       try {
         const packed = await packOrderZip(env, orderId, engine, {
           entries: Array.isArray(body?.entries) ? body.entries : null,
-          reviewed: body?.reviewed === true,
           now: clock(),
         });
         if (!packed.ok) return jsonResponse(packed.status, { ok: false, error: packed.error });

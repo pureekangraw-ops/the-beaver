@@ -428,14 +428,14 @@ function base64ToBytes(b64) {
   return out;
 }
 
-export async function packOrderZip(env, orderId, engine, { entries = null, reviewed = false, now = Date.now() } = {}) {
+export async function packOrderZip(env, orderId, engine, { entries = null, now = Date.now() } = {}) {
   const order = await env.UPLOAD_DB.prepare("SELECT * FROM beaver_orders WHERE order_id = ?").bind(orderId).first();
   if (!order) return { ok: false, status: 404, error: "ORDER_NOT_FOUND" };
   const slots = await listOrderSlots(env, orderId);
   if (slots.length !== 18 || slots.some((s) => !s.source_key)) {
     return { ok: false, status: 409, error: "ORDER_SLOTS_INCOMPLETE" };
   }
-  if (!order.reviewed && reviewed !== true) {
+  if (!order.reviewed) {
     return { ok: false, status: 409, error: "ORDER_REVIEW_REQUIRED" };
   }
 
@@ -490,11 +490,12 @@ export async function packOrderZip(env, orderId, engine, { entries = null, revie
     httpMetadata: { contentType: "application/zip" },
     customMetadata: { orderId, sha256: packageSha },
   });
-  await env.UPLOAD_DB.prepare(`
+  const saved = await env.UPLOAD_DB.prepare(`
     UPDATE beaver_orders
     SET reviewed = 1, status = 'PACKAGED', package_key = ?, package_sha256 = ?, package_bytes = ?, updated_at_ms = ?
-    WHERE order_id = ?
-  `).bind(packageKey, packageSha, zipBytes.byteLength, now, orderId).run();
+    WHERE order_id = ? AND reviewed = 1 AND updated_at_ms = ?
+  `).bind(packageKey, packageSha, zipBytes.byteLength, now, orderId, order.updated_at_ms).run();
+  if (saved.meta.changes !== 1) return { ok: false, status: 409, error: "ORDER_CHANGED_DURING_PACK" };
 
   return { ok: true, zipBytes, packageSha, packageKey };
 }

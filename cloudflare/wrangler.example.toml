@@ -10,10 +10,8 @@ preview_urls = false
 keep_vars = true
 
 [observability]
-enabled = true
-
-[observability.traces]
-enabled = true
+# Upload-session paths carry a customer capability. Do not log request URLs.
+enabled = false
 
 [vars]
 # BEAVER_WEB_ORIGIN = "https://beaver-demo.yggmetro.com"
@@ -39,4 +37,3 @@ migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "BEAVER_BUCKET"
 bucket_name = "the-beaver-upload-demo"
-preview_bucket_name = "the-beaver-upload-demo-preview"

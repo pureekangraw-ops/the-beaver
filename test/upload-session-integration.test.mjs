@@ -310,6 +310,12 @@ test('full R2 upload session flow: Octord create -> presign PUT -> commit -> Bea
     body: JSON.stringify({}),
   });
   assert.equal(unreviewedPack.status, 409);
+  const packClaim = await f.call(UPLOAD_ORIGIN, `/api/orders/${orderId}/pack`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Beaver-Session-Id': ses.session_id },
+    body: JSON.stringify({ reviewed: true }),
+  });
+  assert.equal(packClaim.status, 409);
 
   // Approve and pack all 18 PNGs via Beaver engine
   const revRes = await f.call(UPLOAD_ORIGIN, `/api/orders/${orderId}/review`, {
