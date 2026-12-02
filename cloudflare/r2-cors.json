@@ -1,0 +1,9 @@
+[
+  {
+    "AllowedOrigins": ["https://beaver-upload.yggmetro.com", "https://beaver-demo.yggmetro.com"],
+    "AllowedMethods": ["PUT"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]

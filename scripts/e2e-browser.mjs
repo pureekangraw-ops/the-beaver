@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { createHandler } from '../cloudflare/handler.mjs';
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+const MIGRATION_SQL = readFileSync(new URL('../cloudflare/migrations/001_beaver_upload_sessions.sql', import.meta.url), 'utf8');
+const OCTORD_TOKEN = 'e2e_octord_token';
+
+class SqliteD1Adapter {
+  constructor() {
+    this.db = new DatabaseSync(':memory:');
+    this.db.exec(MIGRATION_SQL);
+  }
+  prepare(sql) {
+    const stmt = this.db.prepare(sql);
+    let params = [];
+    return {
+      bind(...values) { params = values; return this; },
+      async first() { const r = stmt.get(...params); return r ? { ...r } : null; },
+      async all() { return { results: stmt.all(...params).map((r) => ({ ...r })) }; },
+      async run() { const r = stmt.run(...params); return { meta: { changes: Number(r.changes || 0) } }; },
+      _exec() { const r = stmt.run(...params); return { meta: { changes: Number(r.changes || 0) } }; },
+    };
+  }
+  async batch(statements) {
+    this.db.exec('BEGIN');
+    try {
+      const results = [];
+      for (const s of statements) results.push(s._exec());
+      this.db.exec('COMMIT');
+      return results;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+class MemoryR2 {
+  constructor() { this.objects = new Map(); }
+  async put(key, payload, opts = {}) {
+    const bytes = payload instanceof ArrayBuffer ? new Uint8Array(payload) : Uint8Array.from(payload);
+    this.objects.set(key, { bytes: Uint8Array.from(bytes), customMetadata: opts.customMetadata || {} });
+    return { key, size: bytes.byteLength };
+  }
+  async head(key) {
+    const item = this.objects.get(key);
+    return item ? { key, size: item.bytes.byteLength } : null;
+  }
+  async get(key) {
+    const item = this.objects.get(key);
+    if (!item) return null;
+    const copy = Uint8Array.from(item.bytes);
+    return {
+      key, size: copy.byteLength,
+      body: new ReadableStream({ start(c) { c.enqueue(copy); c.close(); } }),
+      async arrayBuffer() { return Uint8Array.from(item.bytes).buffer; },
+    };
+  }
+  async delete(key) { this.objects.delete(key); }
+}
+
+function parseZipEntries(zipBuffer) {
+  const view = new DataView(zipBuffer.buffer, zipBuffer.byteOffset, zipBuffer.byteLength);
+  const eocdOffset = zipBuffer.byteLength - 22;
+  assert.equal(view.getUint32(eocdOffset, true), 0x06054b50);
+  const count = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  const entries = [];
+  let ptr = cdOffset;
+  for (let i = 0; i < count; i++) {
+    const compressedSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOffset = view.getUint32(ptr + 42, true);
+    const name = new TextDecoder().decode(zipBuffer.subarray(ptr + 46, ptr + 46 + nameLen));
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    entries.push({ name, data: zipBuffer.subarray(dataStart, dataStart + compressedSize) });
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+const root = process.env.BEAVER_TEST_ENGINE_DIR;
+assert.ok(root, 'Set BEAVER_TEST_ENGINE_DIR');
+const eng = await import(pathToFileURL(resolve(root, 'cloudflare/worker/processor.mjs')));
+const core = await import(pathToFileURL(resolve(root, 'assets/beaver-core.mjs')));
+const crop = await import(pathToFileURL(resolve(root, 'cloudflare/worker/crop-layout-contract.mjs')));
+const engine = { ...eng, ...core, ...crop };
+
+const bucket = new MemoryR2();
+const db = new SqliteD1Adapter();
+
+let appOrigin;
+let r2Origin;
+
+// 1. Local R2 CORS PUT server (simulates *.r2.cloudflarestorage.com presigned PUT)
+const r2Server = createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', appOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'PUT');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'ETag');
+  if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
+  if (req.method === 'PUT') {
+    const key = decodeURIComponent(new URL(req.url, r2Origin).pathname.slice(1));
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    await bucket.put(key, Buffer.concat(chunks));
+    res.writeHead(200, { ETag: '"e2e-etag"' }).end();
+    return;
+  }
+  res.writeHead(404).end();
+});
+
+await new Promise((r) => r2Server.listen(0, '127.0.0.1', r));
+r2Origin = `http://127.0.0.1:${r2Server.address().port}`;
+
+const pages = {
+  '/': readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'),
+  '/beaver-image.mjs': readFileSync(new URL('../public/beaver-image.mjs', import.meta.url), 'utf8'),
+  '/upload.html': readFileSync(new URL('../public/upload.html', import.meta.url), 'utf8'),
+};
+
+let handlerRef;
+const appServer = createServer(async (req, res) => {
+  const url = new URL(req.url, appOrigin);
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const body = chunks.length ? Buffer.concat(chunks) : undefined;
+  const webReq = new Request(url, {
+    method: req.method,
+    headers: req.headers,
+    ...(body && !['GET', 'HEAD'].includes(req.method) ? { body } : {}),
+  });
+  const env = {
+    BEAVER_WEB_ORIGIN: appOrigin,
+    BEAVER_UPLOAD_ORIGIN: appOrigin,
+    BEAVER_PUBLIC_UPLOAD_ENABLED: 'true',
+    BEAVER_ALLOW_LOCALHOST_ORIGIN: 'true',
+    BEAVER_TEST_R2_ORIGIN: r2Origin,
+    BEAVER_OCTORD_TOKEN: OCTORD_TOKEN,
+    UPLOAD_DB: db,
+    BEAVER_BUCKET: bucket,
+  };
+  const webRes = await handlerRef(webReq, env);
+  res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+  res.end(Buffer.from(await webRes.arrayBuffer()));
+});
+
+handlerRef = createHandler({
+  pages,
+  engine,
+  signPutUrl: async (_env, { key }) => `${r2Origin}/${key.split('/').map(encodeURIComponent).join('/')}?X-Amz-Signature=e2e`,
+});
+
+await new Promise((r) => appServer.listen(0, '127.0.0.1', r));
+appOrigin = `http://127.0.0.1:${appServer.address().port}`;
+
+const workDir = await mkdtemp(join(tmpdir(), 'beaver-e2e-'));
+const rgba = new Uint8Array(400 * 400 * 4);
+for (let y = 0; y < 400; y++) {
+  for (let x = 0; x < 400; x++) {
+    const i = (y * 400 + x) * 4;
+    rgba[i] = (Math.floor(x / 100) * 60 + 40) % 256;
+    rgba[i + 1] = (Math.floor(y / 100) * 60 + 50) % 256;
+    rgba[i + 2] = 180;
+    rgba[i + 3] = 255;
+  }
+}
+const boardPngPath = join(workDir, 'board-4x4.png');
+await writeFile(boardPngPath, Buffer.from(await engine.encodePng({ width: 400, height: 400, rgba })));
+const fakePngPath = join(workDir, 'renamed-jpg.png');
+await writeFile(fakePngPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]));
+
+const browser = await chromium.launch({
+  executablePath: '/usr/bin/google-chrome',
+  headless: true,
+});
+
+async function runViewportFlow(label, viewport) {
+  // Create order + session via Octord service auth
+  const ordRes = await fetch(`${appOrigin}/api/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${OCTORD_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_type: 'stickers' }),
+  });
+  const ord = await ordRes.json();
+  assert.equal(ordRes.status, 201);
+
+  const sesRes = await fetch(`${appOrigin}/api/orders/${ord.order_id}/upload-sessions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${OCTORD_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'board', expected_mime: 'image/png', max_bytes: 15 * 1024 * 1024, ttl_seconds: 900 }),
+  });
+  const ses = await sesRes.json();
+  assert.equal(sesRes.status, 201);
+
+  const context = await browser.newContext({ viewport, acceptDownloads: true });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.goto(ses.upload_page_url, { waitUntil: 'networkidle' });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${label}: upload page horizontal overflow`);
+
+  // Upload valid 4x4 PNG
+  await page.locator('#file').setInputFiles(boardPngPath);
+  await page.locator('#upload').click();
+  await page.locator('#open-preview').waitFor({ state: 'visible', timeout: 15000 });
+  const statusText = await page.locator('#status').textContent();
+  assert.match(statusText, /ตรวจผ่านและรับเข้าใบงานเรียบร้อยแล้ว/);
+  assert.match(statusText, /bvr_[0-9a-f]{32}/);
+
+  // Navigate to preview & verify hash secret is stripped from address bar
+  await page.locator('#open-preview').click();
+  await page.locator('#tray .slot').first().waitFor({ state: 'visible', timeout: 15000 });
+  assert.equal(await page.locator('#tray .slot').count(), 18, `${label}: 18 slots visible`);
+  assert.equal(await page.evaluate(() => location.hash), '', `${label}: hash stripped from URL`);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${label}: studio horizontal overflow`);
+
+  // Approve & pack 18-PNG ZIP
+  await page.locator('#reviewed').check();
+  await page.locator('#pack').click();
+  const downloadLink = page.locator('#pack-result a');
+  await downloadLink.waitFor({ state: 'visible', timeout: 15000 });
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    downloadLink.click(),
+  ]);
+  const downloadedPath = join(workDir, `${label}.zip`);
+  await download.saveAs(downloadedPath);
+  const zipBytes = new Uint8Array(readFileSync(downloadedPath));
+  const entries = parseZipEntries(zipBytes);
+  assert.equal(entries.length, 18, `${label}: ZIP must have 18 files`);
+  assert.deepEqual(entries.map((e) => e.name), [
+    ...Array.from({ length: 16 }, (_, i) => String(i + 1).padStart(2, '0') + '.png'),
+    'main.png',
+    'tab.png',
+  ]);
+  for (const entry of entries) {
+    const decoded = await engine.decodePng(entry.data);
+    assert.ok(decoded.width > 0 && decoded.height > 0);
+  }
+  assert.deepEqual(pageErrors, [], `${label}: zero page errors`);
+  await context.close();
+}
+
+try {
+  await runViewportFlow('desktop', { width: 1280, height: 800 });
+  await runViewportFlow('mobile', { width: 390, height: 844 });
+
+  // Also test renamed JPG -> PNG rejection in real browser UI
+  const ordRes = await fetch(`${appOrigin}/api/orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${OCTORD_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_type: 'stickers' }),
+  });
+  const ord = await ordRes.json();
+  const sesRes = await fetch(`${appOrigin}/api/orders/${ord.order_id}/upload-sessions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${OCTORD_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'board' }),
+  });
+  const ses = await sesRes.json();
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  await page.goto(ses.upload_page_url, { waitUntil: 'networkidle' });
+  await page.locator('#file').setInputFiles(fakePngPath);
+  await page.locator('#upload').click();
+  await page.waitForFunction(() => document.getElementById('status')?.textContent?.includes('INVALID_PNG_SIGNATURE'));
+  await ctx.close();
+
+  console.log('E2E browser tests passed: desktop (1280x800), mobile (390x844), 18-PNG ZIP verified, renamed JPG rejected');
+} finally {
+  await browser.close();
+  await new Promise((r) => appServer.close(r));
+  await new Promise((r) => r2Server.close(r));
+  await rm(workDir, { recursive: true, force: true });
+}

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ส่งไฟล์เข้า Beaver</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      font-family: Inter, 'Noto Sans Thai', system-ui, sans-serif;
+      color: #f8fafc;
+      background: #0f172a;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      margin: 0;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    main {
+      width: 100%;
+      max-width: 460px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      padding: 24px;
+      border-radius: 16px;
+      box-sizing: border-box;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 8px; font-size: 1.25rem; }
+    p { color: #cbd5e1; line-height: 1.55; margin: 8px 0; }
+    .meta {
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.9rem;
+    }
+    input, button, a.cta {
+      width: 100%;
+      padding: 13px 14px;
+      box-sizing: border-box;
+      border-radius: 10px;
+      margin-top: 12px;
+      font: inherit;
+      text-align: center;
+      text-decoration: none;
+      display: block;
+    }
+    input {
+      color: #f8fafc;
+      background: #0f172a;
+      border: 1px dashed #64748b;
+    }
+    button, a.cta {
+      font-weight: 700;
+      color: #0f172a;
+      background: #fbbf24;
+      border: 0;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #334155;
+      color: #f8fafc;
+    }
+    a.cta {
+      background: #22c55e;
+      color: #052e16;
+    }
+    button:disabled { opacity: 0.5; cursor: default; }
+    #status { margin-top: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.95rem; }
+    .bad { color: #fca5a5; }
+    .good { color: #86efac; }
+    .warn { color: #fde68a; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ส่งภาพ PNG เข้า The Beaver</h1>
+  <p id="meta" class="meta">กำลังอ่านใบงาน...</p>
+  <input id="file" type="file" accept="image/png,.png" disabled />
+  <button id="upload" disabled>ส่งไฟล์เข้าโรงงาน</button>
+  <button id="retry" class="secondary" hidden>ลองลงทะเบียนเข้า Beaver อีกครั้ง (ไม่ต้องอัปโหลดใหม่)</button>
+  <a id="open-preview" class="cta" hidden>เปิดดูพรีวิว 18 ช่องและแพ็ก ZIP →</a>
+  <div id="status" role="status" aria-live="polite"></div>
+</main>
+<script>
+(() => {
+  const parts = location.pathname.split("/").filter(Boolean);
+  const sessionId = parts[parts.length - 1] || "";
+  const meta = document.getElementById("meta");
+  const fileInput = document.getElementById("file");
+  const button = document.getElementById("upload");
+  const retryButton = document.getElementById("retry");
+  const openPreview = document.getElementById("open-preview");
+  const status = document.getElementById("status");
+  let session;
+  let lastClientSha256 = null;
+
+  const report = (s, kind = "") => {
+    status.textContent = s;
+    status.className = kind;
+  };
+
+  function showRegistered(orderId, sid, receiptId) {
+    fileInput.disabled = true;
+    button.disabled = true;
+    retryButton.hidden = true;
+    openPreview.href = `/o/${encodeURIComponent(orderId)}#session=${encodeURIComponent(sid)}`;
+    openPreview.hidden = false;
+    report(
+      `ตรวจผ่านและรับเข้าใบงานเรียบร้อยแล้ว${receiptId ? `\nใบรับ: ${receiptId}` : ""}\nกดปุ่มด้านบนเพื่อตรวจพรีวิว 18 ช่องและแพ็ก ZIP`,
+      "good"
+    );
+  }
+
+  async function digestFile(file) {
+    const data = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    return [...new Uint8Array(digest)].map((v) => v.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function commitUpload(clientSha256) {
+    const commit = await fetch(
+      `/api/orders/${encodeURIComponent(session.order_id)}/upload-sessions/${encodeURIComponent(session.session_id)}/commit`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(clientSha256 ? { client_sha256: clientSha256 } : {}),
+      }
+    );
+    const result = await commit.json().catch(() => ({}));
+    if (commit.ok && result.status === "REGISTERED") {
+      showRegistered(session.order_id, session.session_id, result.receipt_id);
+      return;
+    }
+    if (result.status === "COMMITTED" || commit.status === 202 || commit.status === 503) {
+      retryButton.hidden = false;
+      retryButton.disabled = false;
+      report(
+        `อัปโหลดและตรวจไฟล์เก็บใน R2 แล้ว แต่ระบบรับงานยังตอบไม่ครบ (${result.error || commit.status})\nกด "ลองลงทะเบียนเข้า Beaver อีกครั้ง" ได้โดยไม่ต้องอัปโหลดใหม่`,
+        "warn"
+      );
+      return;
+    }
+    retryButton.hidden = true;
+    throw new Error(result.error || `ตรวจไฟล์ไม่ผ่าน (${commit.status})`);
+  }
+
+  async function fetchSession() {
+    const res = await fetch(`/api/upload-sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error ? `ลิงก์นี้หมดอายุหรือใช้ไม่ได้แล้ว (${data.error})` : "ลิงก์นี้หมดอายุหรือใช้ไม่ได้แล้ว กรุณาขอลิงก์ใหม่");
+    }
+    session = data;
+    meta.textContent = `ใบงาน ${data.order_id} | ${data.target === "board" ? "แผ่นกริด 4×4 (16+2 ช่อง)" : `ช่อง ${data.asset_id}`} | ไม่เกิน ${(data.max_bytes / 1048576).toFixed(1)} MiB`;
+    if (data.status === "REGISTERED") {
+      showRegistered(data.order_id, data.session_id, data.receipt_id);
+      return;
+    }
+    if (data.status === "COMMITTED" || data.status === "REGISTERING") {
+      retryButton.hidden = false;
+      retryButton.disabled = false;
+      report(`ไฟล์ผ่านการตรวจและเก็บใน R2 แล้ว (สถานะ: ${data.status}) กดลองลงทะเบียนซ้ำเพื่อรับใบรับงาน`, "warn");
+      return;
+    }
+    if (data.status !== "PENDING") {
+      report("ไฟล์รับเข้าระบบแล้ว สถานะ: " + data.status + " หากยังไม่ขึ้นในใบงานให้ตรวจสถานะกับผู้ดูแล");
+      return;
+    }
+    fileInput.disabled = false;
+    button.disabled = false;
+  }
+
+  button.addEventListener("click", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) { report("กรุณาเลือกไฟล์ก่อน", "bad"); return; }
+    const isPngMimeOrExt = file.type === "image/png" || (!file.type && /\.png$/i.test(file.name)) || /\.png$/i.test(file.name);
+    if (!isPngMimeOrExt) { report("ต้องเป็นไฟล์ PNG (.png)", "bad"); return; }
+    if (file.size < 1 || file.size > session.max_bytes) { report("ขนาดไฟล์เกินกำหนดหรือไม่ถูกต้อง", "bad"); return; }
+    if (Date.now() >= Date.parse(session.expires_at)) { report("ลิงก์หมดอายุแล้ว กรุณาขอลิงก์ใหม่", "bad"); return; }
+    button.disabled = true;
+    retryButton.hidden = true;
+    try {
+      report("1/3 คำนวณ SHA-256...");
+      lastClientSha256 = await digestFile(file);
+      report("2/3 อัปโหลดตรงเข้า R2...");
+      const put = await fetch(session.presigned_put_url, {
+        method: "PUT",
+        headers: { "Content-Type": "image/png" },
+        body: file,
+      });
+      if (!put.ok) throw new Error(`ส่งไฟล์เข้า R2 ไม่สำเร็จ (${put.status})`);
+      report("3/3 ตรวจไฟล์และลงทะเบียนเข้า Beaver...");
+      await commitUpload(lastClientSha256);
+    } catch (e) {
+      report(e?.message || "อัปโหลดมีปัญหา โปรดลองใหม่", "bad");
+      button.disabled = false;
+    }
+  });
+
+  retryButton.addEventListener("click", async () => {
+    if (!session) return;
+    retryButton.disabled = true;
+    try {
+      report("กำลังลงทะเบียนเข้า Beaver ซ้ำ...");
+      await commitUpload(lastClientSha256);
+    } catch (e) {
+      report(e?.message || "ลองลงทะเบียนซ้ำไม่สำเร็จ", "bad");
+      retryButton.disabled = false;
+    }
+  });
+
+  fetchSession().catch((e) => {
+    meta.textContent = "เปิดใบงานไม่สำเร็จ";
+    report(e.message, "bad");
+  });
+})();
+</script>
+</body>
+</html>

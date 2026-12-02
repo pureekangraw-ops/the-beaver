@@ -68,11 +68,21 @@ async function renderSlot(slot) {
   return { name: slot.name, png: base64(new Uint8Array(await png.arrayBuffer())) };
 }
 
-export async function buildStickerZip(slots) {
+export async function buildStickerZip(slots, options = {}) {
   if (slots.length !== 18 || slots.some(slot => !slot.art)) throw new Error('ต้องมีภาพครบ 18 ช่อง');
   const entries = [];
   for (const slot of slots) entries.push(await renderSlot(slot));
-  const response = await sendImageJob('/api/images/zip', 'application/json', JSON.stringify(entries));
+  const endpoint = options.endpoint ?? '/api/images/zip';
+  const payload = typeof options.wrapPayload === 'function' ? options.wrapPayload(entries) : entries;
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new Error(error?.message ?? error?.error ?? 'Beaver รับงานไม่ได้ (' + response.status + ')');
+  }
   return response.blob();
 }
 
