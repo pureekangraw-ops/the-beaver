@@ -63,12 +63,22 @@ function readyTurnstile() {
   if (!scriptReady) {
     scriptReady = new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      script.onload = () => window.turnstile?.ready ? window.turnstile.ready(resolve) : reject(Error("CHECK_UNAVAILABLE"));
-      script.onerror = () => {
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=beaverGuestTurnstileLoaded";
+      script.async = true;
+      const fail = () => {
+        clearTimeout(timeout);
+        delete window.beaverGuestTurnstileLoaded;
         script.remove();
         reject(Error("CHECK_UNAVAILABLE"));
       };
+      const timeout = setTimeout(fail, 15000);
+      window.beaverGuestTurnstileLoaded = () => {
+        if (typeof window.turnstile?.render !== "function") return fail();
+        clearTimeout(timeout);
+        delete window.beaverGuestTurnstileLoaded;
+        resolve();
+      };
+      script.onerror = fail;
       document.head.append(script);
     }).catch(error => { scriptReady = undefined; throw error; });
   }
