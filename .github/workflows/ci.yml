@@ -1,0 +1,29 @@
+name: The Beaver CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: |
+          node --check cloudflare/handler.mjs
+          node --check cloudflare/order-store.mjs
+          node --check cloudflare/upload-routes.mjs
+          node --check cloudflare/r2-presign.mjs
+          node --check cloudflare/build.mjs
+          node --check scripts/e2e-browser.mjs
+      - run: node --test test/studio-ui.test.mjs test/upload-routes.test.mjs

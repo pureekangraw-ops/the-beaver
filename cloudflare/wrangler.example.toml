@@ -1,0 +1,42 @@
+# Example Wrangler configuration for The Beaver customer/demo Worker.
+# Keep real account IDs, emails, audience tags, and S3 credentials out of Git.
+# Bind UPLOAD_DB and BEAVER_BUCKET to customer resources (separate from ygg-beaver-factory).
+name = "the-beaver-private-demo"
+main = "../.worker-build/beaver-worker.mjs"
+compatibility_date = "2026-12-02"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+keep_vars = true
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+# BEAVER_WEB_ORIGIN = "https://beaver-demo.yggmetro.com"
+# BEAVER_UPLOAD_ORIGIN = "https://beaver-upload.yggmetro.com"
+# BEAVER_PUBLIC_UPLOAD_ENABLED = "true"
+# BEAVER_ACCESS_ISSUER = "https://pureekangraw.cloudflareaccess.com"
+# BEAVER_ACCESS_AUD = "<access-app-audience>"
+# BEAVER_ALLOWED_EMAIL = "<approved-tester-email>"
+# CF_ACCOUNT_ID = "<cloudflare-account-id>"
+# R2_BUCKET_NAME = "the-beaver-upload-demo"
+
+# Required Worker Secrets (set via `wrangler secret put` or Cloudflare dashboard):
+# - R2_ACCESS_KEY_ID (scoped ONLY to the customer R2 bucket)
+# - R2_SECRET_ACCESS_KEY (scoped ONLY to the customer R2 bucket)
+# - BEAVER_OCTORD_TOKEN (shared secret for Octord service-to-service order/session creation)
+
+[[d1_databases]]
+binding = "UPLOAD_DB"
+database_name = "the-beaver-upload"
+database_id = "00000000-0000-4000-8000-000000000002"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BEAVER_BUCKET"
+bucket_name = "the-beaver-upload-demo"
+preview_bucket_name = "the-beaver-upload-demo-preview"
