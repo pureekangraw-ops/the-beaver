@@ -167,6 +167,7 @@ export function createUploadRoutes({
     if (row.status !== "PENDING") return response(base);
     const ttl = Math.ceil((row.expires_at_ms - clock()) / 1000);
     if (ttl <= 0) return error(410, "SESSION_EXPIRED");
+    if (row.staging_key.startsWith("staging/guest/")) return response(base);
     const url = await signPutUrl(env, { key: row.staging_key, ttlSeconds: Math.min(MAX_TTL, ttl) });
     return response({ ...base, presigned_put_url: url, required_headers: { "Content-Type": "image/png" } });
   }
