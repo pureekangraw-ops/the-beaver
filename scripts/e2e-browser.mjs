@@ -129,6 +129,8 @@ const pages = {
   '/': readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'),
   '/beaver-image.mjs': readFileSync(new URL('../public/beaver-image.mjs', import.meta.url), 'utf8'),
   '/upload.html': readFileSync(new URL('../public/upload.html', import.meta.url), 'utf8'),
+  '/customer.html': readFileSync(new URL('../public/customer.html', import.meta.url), 'utf8'),
+  '/customer.mjs': readFileSync(new URL('../public/customer.mjs', import.meta.url), 'utf8'),
 };
 
 let handlerRef;
@@ -149,6 +151,9 @@ const appServer = createServer(async (req, res) => {
     BEAVER_ALLOW_LOCALHOST_ORIGIN: 'true',
     BEAVER_TEST_R2_ORIGIN: r2Origin,
     BEAVER_OCTORD_TOKEN: OCTORD_TOKEN,
+    BEAVER_GUEST_UPLOAD_ENABLED: 'true',
+    BEAVER_GUEST_SITE_KEY: 'e2e-public-key',
+    BEAVER_GUEST_TURNSTILE_SECRET: 'e2e-guest-secret',
     UPLOAD_DB: db,
     BEAVER_BUCKET: bucket,
   };
@@ -160,6 +165,7 @@ const appServer = createServer(async (req, res) => {
 handlerRef = createHandler({
   pages,
   engine,
+  verifyGuestChallenge: async ({token}) => token === 'browser-test-verified',
   signPutUrl: async (_env, { key }) => `${r2Origin}/${key.split('/').map(encodeURIComponent).join('/')}?X-Amz-Signature=e2e`,
 });
 
@@ -256,7 +262,45 @@ async function runViewportFlow(label, viewport) {
   await context.close();
 }
 
+async function runGuestFlow() {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, acceptDownloads: true });
+  try {
+    await context.route('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit', route => route.fulfill({
+      contentType: 'application/javascript',
+      body: 'window.turnstile = {ready(callback){ callback(); }, render(element, options){ element.dataset.fixture = "ready"; options.callback("browser-test-verified"); return "guest"; }, remove(){}};',
+    }));
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(appOrigin, { waitUntil: 'domcontentloaded' });
+    await page.locator('[data-file]').setInputFiles(boardPngPath);
+    await page.locator('[data-fixture=ready]').waitFor({ state: 'attached' });
+    await page.locator('[data-submit]').click();
+    await page.locator('[data-panel="2"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.tile').count(), 18);
+    assert.equal(await page.locator('[data-pack]').isDisabled(), true);
+    await page.getByRole('button', { name: 'tab.png', exact: true }).click();
+    await page.getByRole('dialog', { name: 'tab.png' }).waitFor();
+    await page.getByRole('button', { name: 'กลับไปดูทั้ง 18 ช่อง' }).click();
+    await page.locator('[data-confirm]').check();
+    await page.locator('[data-pack]').click();
+    const link = page.locator('[data-download]');
+    await link.waitFor({ state: 'visible' });
+    const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+    const zipPath = join(workDir, 'guest.zip');
+    await download.saveAs(zipPath);
+    const entries = parseZipEntries(new Uint8Array(readFileSync(zipPath)));
+    assert.equal(entries.length, 18);
+    assert.deepEqual(entries.slice(-2).map(entry => entry.name), ['main.png', 'tab.png']);
+    assert.deepEqual(errors, []);
+    console.log('Guest browser E2E passed: direct homepage, PNG selection, 18-slot review, 18-PNG ZIP');
+  } finally {
+    await context.close();
+  }
+}
+
 try {
+  await runGuestFlow();
   await runViewportFlow('desktop', { width: 1280, height: 800 });
   await runViewportFlow('mobile', { width: 390, height: 844 });
 

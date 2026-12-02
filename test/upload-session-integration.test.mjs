@@ -65,6 +65,7 @@ class MemoryR2 {
     this.objects = new Map();
   }
   async put(key, payload, opts = {}) {
+    if (opts.onlyIf?.get("If-None-Match") === "*" && this.objects.has(key)) return null;
     const bytes = payload instanceof ArrayBuffer
       ? new Uint8Array(payload)
       : ArrayBuffer.isView(payload)
@@ -143,7 +144,7 @@ async function shaHex(bytes) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function makeFixture({ engine, nowStart = 2_000_000_000_000 } = {}) {
+async function makeFixture({ engine, nowStart = 2_000_000_000_000, verifyGuestChallenge } = {}) {
   let now = nowStart;
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const jwks = createLocalJWKSet({ keys: [{ ...await exportJWK(publicKey), kid: 'k1' }] });
@@ -159,6 +160,8 @@ async function makeFixture({ engine, nowStart = 2_000_000_000_000 } = {}) {
     '/': readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'),
     '/beaver-image.mjs': readFileSync(new URL('../public/beaver-image.mjs', import.meta.url), 'utf8'),
     '/upload.html': readFileSync(new URL('../public/upload.html', import.meta.url), 'utf8'),
+    '/customer.html': readFileSync(new URL('../public/customer.html', import.meta.url), 'utf8'),
+    '/customer.mjs': readFileSync(new URL('../public/customer.mjs', import.meta.url), 'utf8'),
   };
 
   const env = {
@@ -182,6 +185,7 @@ async function makeFixture({ engine, nowStart = 2_000_000_000_000 } = {}) {
     pages,
     engine,
     testKey: jwks,
+    verifyGuestChallenge,
     clock: () => now,
     newId: () => (++seq).toString(16).padStart(32, '0'),
     cut: async () => [],
@@ -472,4 +476,74 @@ test('negative & resilience cases: bad type, corrupt PNG, oversize, SHA mismatch
   const mainCommit = await commit(sMainId);
   assert.equal(mainCommit.status, 200);
   assert.equal((await mainCommit.json()).status, 'REGISTERED');
+});
+
+test('permanent customer URL registers one guest order and produces a reviewed ZIP of 18 PNGs', async () => {
+  const engine = await loadPinnedEngine();
+  let checks = 0;
+  const f = await makeFixture({
+    engine,
+    verifyGuestChallenge: async ({ token, hostname }) => {
+      checks++;
+      return token === 'test-valid-token' && hostname === 'beaver-upload.yggmetro.com';
+    },
+  });
+  Object.assign(f.env, { BEAVER_GUEST_UPLOAD_ENABLED: 'true', BEAVER_GUEST_SITE_KEY: 'test-site-key', BEAVER_GUEST_TURNSTILE_SECRET: 'test-secret' });
+  const page = await f.call(UPLOAD_ORIGIN, '/');
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /data-sitekey="test-site-key"/);
+  assert.equal((await f.call(UPLOAD_ORIGIN, '/customer.mjs')).status, 200);
+  assert.equal((await f.call(WEB_ORIGIN, '/')).status, 401);
+  assert.equal((await f.call(UPLOAD_ORIGIN, '/api/orders', { method:'POST', body:'{}' })).status, 401);
+
+  const pixels = new Uint8Array(80 * 80 * 4).fill(255);
+  const png = new Uint8Array(await engine.encodePng({ width: 80, height: 80, rgba: pixels }));
+  const sha = await shaHex(png);
+  const attempt = 'c'.repeat(64);
+  const submit = (overrides = {}, body = png) => f.call(UPLOAD_ORIGIN, '/api/customer/upload', {
+    method: 'POST',
+    headers: {
+      Origin: UPLOAD_ORIGIN, 'CF-Connecting-IP': '198.51.100.12', 'Content-Type': 'image/png',
+      'X-Beaver-Attempt': attempt, 'X-Beaver-Sha256': sha, 'X-Beaver-Challenge': 'test-valid-token',
+      ...overrides,
+    },
+    body,
+  });
+  assert.equal((await submit({Origin: WEB_ORIGIN})).status, 403);
+  assert.equal((await submit({'X-Beaver-Challenge':'bad'})).status, 403);
+  assert.equal((await submit({'X-Beaver-Sha256':'0'.repeat(64)})).status, 422);
+  const before = await f.env.UPLOAD_DB.prepare('SELECT count(*) AS n FROM beaver_orders').first();
+  assert.equal(before.n, 0);
+
+  const [first, second] = await Promise.all([submit(), submit()]);
+  assert.ok([first.status, second.status].every(status => status === 200 || status === 202));
+  const checksAfterCreation = checks;
+  const response = await submit({'X-Beaver-Challenge':''});
+  assert.equal(response.status, 200);
+  const session = await response.json();
+  assert.equal(session.status, 'REGISTERED');
+  assert.equal(session.sha256, sha);
+  assert.ok(session.receipt_id);
+  assert.equal(session.presigned_put_url, undefined);
+  const count = await f.env.UPLOAD_DB.prepare('SELECT count(*) AS n FROM beaver_orders WHERE created_by = ?').bind('guest').first();
+  assert.equal(count.n, 1);
+  assert.equal(checks, checksAfterCreation);
+  assert.equal((await submit({'X-Beaver-Sha256':'0'.repeat(64)})).status, 409);
+  const accepted = await f.env.BEAVER_BUCKET.get(`accepted/${session.order_id}/${session.session_id}.png`);
+  assert.equal(await shaHex(new Uint8Array(await accepted.arrayBuffer())), sha);
+
+  const path = '/api/orders/' + session.order_id;
+  const headers = { 'Content-Type': 'application/json', 'X-Beaver-Session-Id': session.session_id };
+  assert.equal((await f.call(UPLOAD_ORIGIN, path)).status, 403);
+  const order = await (await f.call(UPLOAD_ORIGIN, path, {headers})).json();
+  assert.equal(order.order.slots.filter(s => s.has_art).length, 18);
+  const post = (tail, body) => f.call(UPLOAD_ORIGIN, path + tail, { method:'POST', headers, body:JSON.stringify(body) });
+  assert.equal((await post('/pack', {})).status, 409);
+  assert.equal((await post('/review', {reviewed:true})).status, 200);
+  const packed = await post('/pack', {});
+  assert.equal(packed.status, 200);
+  const entries = parseZipEntries(new Uint8Array(await packed.arrayBuffer()));
+  assert.deepEqual(entries.map(entry => entry.name),
+    [...Array.from({length:16}, (_, i) => String(i + 1).padStart(2,'0') + '.png'), 'main.png', 'tab.png']);
+  for (const entry of entries) assert.ok((await engine.decodePng(entry.data)).width > 0);
 });

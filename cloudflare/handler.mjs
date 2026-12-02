@@ -1,6 +1,7 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { signR2PutUrl } from "./r2-presign.mjs";
 import { createUploadRoutes } from "./upload-routes.mjs";
+import { createGuestUpload, guestUploadReady, GUEST_UPLOAD_PATH } from "./guest-upload.mjs";
 import {
   createOrder,
   authorizeOrderCaller,
@@ -18,6 +19,7 @@ import {
 
 const STUDIO_CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const UPLOAD_CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.r2.cloudflarestorage.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CUSTOMER_CSP = "default-src 'none'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 const baseHeaders = {
   "Cache-Control": "no-store",
@@ -88,6 +90,7 @@ export function createHandler({
   clock = () => Date.now(),
   newId = () => crypto.randomUUID().replace(/-/g, ""),
   rateLimiter = checkD1RateLimit,
+  verifyGuestChallenge,
 } = {}) {
   async function verifyAccessJwt(req, env) {
     const token = req.headers.get("cf-access-jwt-assertion");
@@ -126,6 +129,13 @@ export function createHandler({
     verifyImageBytes: ({ bytes, target }) => verifyBeaverPng({ bytes, target }, engine),
     registerAcceptedSource: (ctx) => registerAcceptedSource(ctx, engine, clock()),
   });
+  const guestUpload = createGuestUpload({
+    commit: uploadRoutes.commit,
+    readBytes: readBoundedBytes,
+    reply: jsonResponse,
+    clock,
+    verifyChallenge: verifyGuestChallenge,
+  });
 
   function safeDecode(value) {
     try {
@@ -149,6 +159,19 @@ export function createHandler({
     const originHeader = req.headers.get("origin");
     if (path.startsWith("/api/") && originHeader && originHeader !== url.origin) {
       return response(403);
+    }
+
+    if (allowPublicUploadRoutes && guestUploadReady(env)) {
+      if (path === GUEST_UPLOAD_PATH) return guestUpload(req, env, url);
+      if (path === "/" || path === "/customer.mjs") {
+        if (req.method !== "GET" && req.method !== "HEAD") return response(405);
+        const isPage = path === "/";
+        const content = isPage
+          ? pages["/customer.html"].replace("__BEAVER_GUEST_SITE_KEY__", env.BEAVER_GUEST_SITE_KEY)
+          : pages[path];
+        return response(200, req.method === "HEAD" ? null : content,
+          isPage ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8", CUSTOMER_CSP);
+      }
     }
 
     // Upload session routes (token/capability protected; Access-enforced if on Access-only origin)

@@ -37,3 +37,8 @@ migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "BEAVER_BUCKET"
 bucket_name = "the-beaver-upload-demo"
+
+# Permanent customer homepage on BEAVER_UPLOAD_ORIGIN.
+# Add BEAVER_GUEST_UPLOAD_ENABLED = "true" and BEAVER_GUEST_SITE_KEY to [vars]
+# only when the hostname's managed Turnstile widget is configured.
+# Bind its secret as BEAVER_GUEST_TURNSTILE_SECRET. Keep it out of source control.

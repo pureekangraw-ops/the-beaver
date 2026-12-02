@@ -77,7 +77,7 @@ export async function checkD1RateLimit({ request, env, action, scopeKey, now = D
   return { allowed: true };
 }
 
-export async function createOrder(env, { createdBy, productType = "stickers", orderId = null, now = Date.now() }) {
+export async function createOrder(env, { createdBy, productType = "stickers", orderId = null, now = Date.now(), initialUpload = null }) {
   if (productType !== "stickers") throw new Error("UNSUPPORTED_PRODUCT_TYPE");
   const id = orderId || `ord_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
   if (!ID_RE.test(id)) throw new Error("INVALID_ORDER_ID");
@@ -101,7 +101,9 @@ export async function createOrder(env, { createdBy, productType = "stickers", or
     `).bind(id, slot.slotId, slot.slotIndex, slot.filename, slot.role, slot.width, slot.height, now)
   );
 
-  await env.UPLOAD_DB.batch([insertOrder, ...insertSlots]);
+  const statements = [insertOrder, ...insertSlots];
+  if (initialUpload) statements.push(initialUpload);
+  await env.UPLOAD_DB.batch(statements);
   const order = await env.UPLOAD_DB.prepare("SELECT * FROM beaver_orders WHERE order_id = ?").bind(id).first();
   const slots = await listOrderSlots(env, id);
   return { order: publicOrderView(order, slots), orderToken };

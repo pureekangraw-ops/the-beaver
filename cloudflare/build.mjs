@@ -16,6 +16,8 @@ const pages = {
   '/': readFileSync('public/index.html', 'utf8'),
   '/beaver-image.mjs': readFileSync('public/beaver-image.mjs', 'utf8'),
   '/upload.html': readFileSync('public/upload.html', 'utf8'),
+  '/customer.html': readFileSync('public/customer.html', 'utf8'),
+  '/customer.mjs': readFileSync('public/customer.mjs', 'utf8'),
 };
 
 const entry = `
