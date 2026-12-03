@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createUploadRoutes } from '../cloudflare/upload-routes.mjs';
 import { createHandler } from '../cloudflare/handler.mjs';
 import { signR2PutUrl } from '../cloudflare/r2-presign.mjs';
@@ -74,6 +75,99 @@ class MemoryR2 {
   }
   async delete(key) { this.objects.delete(key); }
 }
+
+test('stable order upload requires Access and a private session cannot be used on the public host', async () => {
+  const web = 'https://beaver-demo.yggmetro.com';
+  const issuer = 'https://beaver-access.example.test';
+  const audience = 'beaver-studio';
+  const owner = 'owner@example.test';
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const testKey = createLocalJWKSet({ keys: [{ ...await exportJWK(publicKey), kid: 'fixture' }] });
+  const sign = email => new SignJWT({ email }).setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
+    .setIssuer(issuer).setAudience(audience).setExpirationTime('5m').sign(privateKey);
+  const auth = { 'Cf-Access-Jwt-Assertion': await sign(owner) };
+  const env = {
+    BEAVER_WEB_ORIGIN: web, BEAVER_UPLOAD_ORIGIN: ORIGIN, BEAVER_PUBLIC_UPLOAD_ENABLED: 'true',
+    BEAVER_ACCESS_ISSUER: issuer, BEAVER_ACCESS_AUD: audience, BEAVER_ALLOWED_EMAIL: owner,
+    UPLOAD_DB: new SqliteD1(), BEAVER_BUCKET: new MemoryR2(),
+  };
+  let now = 2_000_000_000_000, nextId = 0, signed = 0;
+  const handle = createHandler({
+    pages: { '/': '<body data-owner-studio="false">', '/upload.html': 'fixture upload form' },
+    engine: {
+      decodePng: async () => ({ width: 4, height: 4, rgba: new Uint8Array(64) }),
+      renderSlotLayout: image => image,
+      encodePng: async () => PNG,
+    },
+    testKey, clock: () => now,
+    newId: () => (++nextId).toString(16).padStart(32, '0'),
+    signPutUrl: async () => { signed++; return 'https://fixture.r2.cloudflarestorage.com/signed'; },
+  });
+  const { order, orderToken } = await createOrder(env, { createdBy: owner, now });
+  const prefix = '/o/' + order.order_id;
+  const sessionPath = '/api/orders/' + order.order_id + '/owner-upload-sessions';
+  const call = (origin, path, init) => handle(new Request(origin + path, init), env);
+  const post = (headers, body = { target: 'board', ttl_seconds: 60 }) => ({
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+  assert.equal((await call(web, prefix + '/upload')).status, 401);
+  assert.equal((await call(ORIGIN, prefix + '/upload', { headers: auth })).status, 404);
+  assert.equal((await call(web, prefix + '/upload', { headers: { 'Cf-Access-Jwt-Assertion': await sign('other@example.test') } })).status, 403);
+  assert.equal((await call(web, '/o/nonexistent/upload', { headers: auth })).status, 404);
+  const page = await call(web, prefix + '/upload', { headers: auth });
+  assert.equal(page.status, 200);
+  assert.equal(await page.text(), 'fixture upload form');
+  assert.match(page.headers.get('Content-Security-Policy'), /r2\.cloudflarestorage\.com/);
+  assert.match(await (await call(web, prefix, { headers: auth })).text(), /data-owner-studio="true"/);
+  assert.match(await (await call(ORIGIN, prefix)).text(), /data-owner-studio="false"/);
+  assert.equal((await call(web, sessionPath, post({ Origin: web, 'X-Beaver-Order-Token': orderToken }))).status, 401);
+  assert.equal((await call(web, sessionPath, post({ ...auth, Origin: ORIGIN }))).status, 403);
+  assert.equal((await call(ORIGIN, sessionPath, post({ ...auth, Origin: ORIGIN }))).status, 404);
+
+  const createPrivate = async () => {
+    const reply = await call(web, sessionPath, post({ ...auth, Origin: web }));
+    assert.equal(reply.status, 201);
+    return reply.json();
+  };
+  const first = await createPrivate();
+  assert.equal(first.upload_page_url, web + prefix + '/upload');
+  assert.equal(first.presigned_put_url, undefined);
+  assert.equal(signed, 0);
+  const readFirst = '/api/upload-sessions/' + first.session_id;
+  assert.equal((await call(web, readFirst)).status, 401);
+  assert.equal((await call(ORIGIN, readFirst)).status, 410);
+  const read = await call(web, readFirst, { headers: auth });
+  assert.equal(read.status, 200);
+  assert.equal((await read.json()).presigned_put_url, 'https://fixture.r2.cloudflarestorage.com/signed');
+  assert.equal(signed, 1);
+  const commit = '/api/orders/' + order.order_id + '/upload-sessions/' + first.session_id + '/commit';
+  assert.equal((await call(ORIGIN, commit, post({ Origin: ORIGIN }, {}))).status, 410);
+  now += 60_001;
+  assert.equal((await (await call(web, readFirst, { headers: auth })).json()).error, 'SESSION_EXPIRED');
+  const replacement = await createPrivate();
+  assert.notEqual(replacement.session_id, first.session_id);
+  assert.equal(replacement.order_id, first.order_id);
+  assert.equal(replacement.upload_page_url, first.upload_page_url);
+  const stored = await env.UPLOAD_DB.prepare("SELECT staging_key FROM beaver_upload_sessions WHERE session_id = ?")
+    .bind(replacement.session_id).first();
+  await env.BEAVER_BUCKET.put(stored.staging_key, PNG);
+  const newCommit = '/api/orders/' + order.order_id + '/upload-sessions/' + replacement.session_id + '/commit';
+  assert.equal((await call(web, newCommit, post({ Origin: web }, {}))).status, 401);
+  const committed = await call(web, newCommit, post({ ...auth, Origin: web }, {}));
+  assert.equal(committed.status, 200);
+  const receipt = await committed.json();
+  assert.equal(receipt.status, 'REGISTERED');
+  assert.match(receipt.receipt_id, /^bvr_/);
+  const recorded = await env.BEAVER_BUCKET.get('accepted/' + order.order_id + '/' + replacement.session_id + '.png');
+  assert.deepEqual(new Uint8Array(await recorded.arrayBuffer()), PNG);
+  const replay = await (await call(web, newCommit, post({ ...auth, Origin: web }, {}))).json();
+  assert.equal(replay.receipt_id, receipt.receipt_id);
+  const orderApi = '/api/orders/' + order.order_id;
+  assert.equal((await call(ORIGIN, orderApi, { headers: { 'X-Beaver-Session-Id': replacement.session_id } })).status, 403);
+  const savedOrder = await (await call(web, orderApi, { headers: auth })).json();
+  assert.equal(savedOrder.order.board_session_id, replacement.session_id);
+  assert.equal(savedOrder.order.slots.filter(slot => slot.has_art).length, 18);
+});
 
 test('upload-routes + aws4fetch presign + order-store auth + reconcile work against real SQLite schema', async () => {
   let now = 2_000_000_000_000;

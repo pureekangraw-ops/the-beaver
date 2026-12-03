@@ -8,6 +8,9 @@ const SHA_RE = /^[0-9a-f]{64}$/i;
 const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_BYTES = 15 * 1024 * 1024;
 const MAX_TTL = 900;
+// The underscore prefix cannot be an order ID in a legacy staging key.
+const PRIVATE_STAGING_PREFIX = "staging/_owner/";
+export const isPrivateUploadSession = (row) => row.staging_key.startsWith(PRIVATE_STAGING_PREFIX);
 
 function response(data, status = 200, extraHeaders = {}) {
   return Response.json(data, {
@@ -82,7 +85,7 @@ export function createUploadRoutes({
     return null;
   }
 
-  async function create(request, env, orderId) {
+  async function create(request, env, orderId, { privateUpload = false } = {}) {
     if (!ID_RE.test(orderId)) return error(400, "INVALID_ORDER_ID");
     const limited = await enforceLimit(request, env, "create_session", orderId);
     if (limited) return limited;
@@ -111,7 +114,7 @@ export function createUploadRoutes({
 
     let origin;
     try {
-      const configured = new URL(env.BEAVER_UPLOAD_ORIGIN);
+      const configured = new URL(privateUpload ? env.BEAVER_WEB_ORIGIN : env.BEAVER_UPLOAD_ORIGIN);
       const localhostHttp = configured.protocol === "http:"
         && (configured.hostname === "127.0.0.1" || configured.hostname === "localhost")
         && env.BEAVER_ALLOW_LOCALHOST_ORIGIN === "true";
@@ -126,7 +129,8 @@ export function createUploadRoutes({
     const now = clock();
     const expires = now + ttlSeconds * 1000;
     const slot = target === "board" ? "board" : `asset-${assetId}`;
-    const stagingKey = `staging/${orderId}/${slot}-${sessionId}.png`;
+    const stagingPrefix = privateUpload ? PRIVATE_STAGING_PREFIX : "staging/";
+    const stagingKey = `${stagingPrefix}${orderId}/${slot}-${sessionId}.png`;
     await env.UPLOAD_DB.prepare(`
       INSERT INTO beaver_upload_sessions
         (session_id, order_id, target, asset_id, staging_key, status,
@@ -138,18 +142,18 @@ export function createUploadRoutes({
     return response({
       ok: true, session_id: sessionId, order_id: orderId,
       target, asset_id: assetId,
-      upload_page_url: `${origin}/u/${sessionId}`,
+      upload_page_url: privateUpload ? `${origin}${workspacePath(orderId)}/upload` : `${origin}/u/${sessionId}`,
       expires_at: new Date(expires).toISOString(), status: "PENDING",
     }, 201);
   }
 
-  async function read(request, env, sessionId) {
+  async function read(request, env, sessionId, { privateAccess = false } = {}) {
     if (!SESSION_RE.test(sessionId)) return error(404, "UNKNOWN_SESSION");
     const limited = await enforceLimit(request, env, "read_session", sessionId);
     if (limited) return limited;
 
     const row = await one(env.UPLOAD_DB, sessionId);
-    if (!row) return error(410, "SESSION_NOT_FOUND_OR_EXPIRED");
+    if (!row || (isPrivateUploadSession(row) && !privateAccess)) return error(410, "SESSION_NOT_FOUND_OR_EXPIRED");
     const base = {
       ok: true, session_id: row.session_id, order_id: row.order_id,
       target: row.target, asset_id: row.asset_id, max_bytes: row.max_bytes,
@@ -223,13 +227,13 @@ export function createUploadRoutes({
     }
   }
 
-  async function commit(request, env, orderId, sessionId) {
+  async function commit(request, env, orderId, sessionId, { privateAccess = false } = {}) {
     if (!ID_RE.test(orderId) || !SESSION_RE.test(sessionId)) return error(400, "INVALID_IDENTIFIERS");
     const limited = await enforceLimit(request, env, "commit_session", sessionId);
     if (limited) return limited;
 
     const row = await one(env.UPLOAD_DB, sessionId);
-    if (!row) return error(410, "SESSION_NOT_FOUND_OR_EXPIRED");
+    if (!row || (isPrivateUploadSession(row) && !privateAccess)) return error(410, "SESSION_NOT_FOUND_OR_EXPIRED");
     if (row.order_id !== orderId) return error(403, "ORDER_MISMATCH");
     if (row.status === "REGISTERED") {
       return response({

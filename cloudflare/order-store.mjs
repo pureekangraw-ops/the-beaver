@@ -1,3 +1,5 @@
+import { isPrivateUploadSession } from "./upload-routes.mjs";
+
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SESSION_RE = /^ups_[0-9a-f]{32}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -167,9 +169,9 @@ export async function authorizeOrderCaller({ request, env, orderId, allowRegiste
     const sessionId = request.headers.get("X-Beaver-Session-Id")?.trim();
     if (sessionId && SESSION_RE.test(sessionId)) {
       const session = await env.UPLOAD_DB.prepare(
-        "SELECT session_id, order_id, status FROM beaver_upload_sessions WHERE session_id = ?"
+        "SELECT session_id, order_id, status, staging_key FROM beaver_upload_sessions WHERE session_id = ?"
       ).bind(sessionId).first();
-      if (session && session.order_id === orderId && session.status === "REGISTERED") {
+      if (session && session.order_id === orderId && session.status === "REGISTERED" && !isPrivateUploadSession(session)) {
         return { ok: true, actor: "session", order, sessionId };
       }
     }

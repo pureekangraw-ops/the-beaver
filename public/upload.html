@@ -90,6 +90,9 @@
 (() => {
   const parts = location.pathname.split("/").filter(Boolean);
   const sessionId = parts[parts.length - 1] || "";
+  const ownerOrderId = parts[0] === "o" && parts[2] === "upload" ? parts[1] : null;
+  const workspaceUrl = (orderId) => `/o/${encodeURIComponent(orderId)}`;
+  const maxBoardBytes = 15 * 1024 * 1024;
   const meta = document.getElementById("meta");
   const fileInput = document.getElementById("file");
   const button = document.getElementById("upload");
@@ -108,7 +111,7 @@
     fileInput.disabled = true;
     button.disabled = true;
     retryButton.hidden = true;
-    openPreview.href = `/o/${encodeURIComponent(orderId)}#session=${encodeURIComponent(sid)}`;
+    openPreview.href = ownerOrderId ? workspaceUrl(orderId) : `${workspaceUrl(orderId)}#session=${encodeURIComponent(sid)}`;
     openPreview.hidden = false;
     report(
       `ตรวจผ่านและรับเข้าใบงานเรียบร้อยแล้ว${receiptId ? `\nใบรับ: ${receiptId}` : ""}\nกดปุ่มด้านบนเพื่อตรวจพรีวิว 18 ช่องและแพ็ก ZIP`,
@@ -122,40 +125,52 @@
     return [...new Uint8Array(digest)].map((v) => v.toString(16).padStart(2, "0")).join("");
   }
 
+  function showPendingCommit(message) {
+    fileInput.disabled = true;
+    retryButton.hidden = false;
+    retryButton.disabled = false;
+    report(message, "warn");
+  }
+
   async function commitUpload(clientSha256) {
-    const commit = await fetch(
-      `/api/orders/${encodeURIComponent(session.order_id)}/upload-sessions/${encodeURIComponent(session.session_id)}/commit`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(clientSha256 ? { client_sha256: clientSha256 } : {}),
-      }
-    );
+    let commit;
+    try {
+      commit = await fetch(
+        `/api/orders/${encodeURIComponent(session.order_id)}/upload-sessions/${encodeURIComponent(session.session_id)}/commit`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(clientSha256 ? { client_sha256: clientSha256 } : {}),
+        }
+      );
+    } catch {
+      showPendingCommit("ยังยืนยันสถานะรับไฟล์ไม่ได้ ลองลงทะเบียนกับเซสชันเดิมอีกครั้ง");
+      return;
+    }
     const result = await commit.json().catch(() => ({}));
     if (commit.ok && result.status === "REGISTERED") {
       showRegistered(session.order_id, session.session_id, result.receipt_id);
       return;
     }
     if (result.status === "COMMITTED" || commit.status === 202 || commit.status === 503) {
-      retryButton.hidden = false;
-      retryButton.disabled = false;
-      report(
-        `อัปโหลดและตรวจไฟล์เก็บใน R2 แล้ว แต่ระบบรับงานยังตอบไม่ครบ (${result.error || commit.status})\nกด "ลองลงทะเบียนเข้า Beaver อีกครั้ง" ได้โดยไม่ต้องอัปโหลดใหม่`,
-        "warn"
-      );
+      showPendingCommit(`ระบบกำลังตรวจหรือลงทะเบียนไฟล์ (${result.error || commit.status})\nกด "ลองลงทะเบียนเข้า Beaver อีกครั้ง" ได้โดยไม่ต้องอัปโหลดใหม่`);
       return;
     }
     retryButton.hidden = true;
-    throw new Error(result.error || `ตรวจไฟล์ไม่ผ่าน (${commit.status})`);
+    throw Object.assign(new Error(result.error || `ตรวจไฟล์ไม่ผ่าน (${commit.status})`), { code: result.error });
+  }
+
+  async function readSession(id) {
+    const res = await fetch(`/api/upload-sessions/${encodeURIComponent(id)}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw Object.assign(new Error(data.error ? `เปิดเซสชันอัปโหลดไม่สำเร็จ (${data.error})` : "เปิดเซสชันอัปโหลดไม่สำเร็จ"), { code: data.error });
+    }
+    return data;
   }
 
   async function fetchSession() {
-    const res = await fetch(`/api/upload-sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error ? `ลิงก์นี้หมดอายุหรือใช้ไม่ได้แล้ว (${data.error})` : "ลิงก์นี้หมดอายุหรือใช้ไม่ได้แล้ว กรุณาขอลิงก์ใหม่");
-    }
-    session = data;
+    const data = session = await readSession(sessionId);
     meta.textContent = `ใบงาน ${data.order_id} | ${data.target === "board" ? "แผ่นกริด 4×4 (16+2 ช่อง)" : `ช่อง ${data.asset_id}`} | ไม่เกิน ${(data.max_bytes / 1048576).toFixed(1)} MiB`;
     if (data.status === "REGISTERED") {
       showRegistered(data.order_id, data.session_id, data.receipt_id);
@@ -175,32 +190,76 @@
     button.disabled = false;
   }
 
-  button.addEventListener("click", async () => {
+  async function loadOwnerOrder() {
+    const res = await fetch(`/api/orders/${encodeURIComponent(ownerOrderId)}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error("เปิดใบงานไม่สำเร็จ กรุณาตรวจการล็อกอินแล้วเปิดลิงก์เดิมอีกครั้ง");
+    meta.textContent = `ใบงาน ${data.order.order_id} | แผ่นกริด 4×4 (16+2 ช่อง) | ไม่เกิน 15 MiB`;
+    if (data.order.board_session_id) {
+      openPreview.href = workspaceUrl(ownerOrderId);
+      openPreview.hidden = false;
+    }
+    fileInput.disabled = false;
+    button.disabled = false;
+  }
+
+  async function createOwnerSession() {
+    const res = await fetch(`/api/orders/${encodeURIComponent(ownerOrderId)}/owner-upload-sessions`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target: "board" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error(data.error || "สร้างเซสชันอัปโหลดไม่สำเร็จ กรุณาตรวจการล็อกอิน");
+    return readSession(data.session_id);
+  }
+
+  async function uploadFile(file) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (ownerOrderId) session = await createOwnerSession();
+        report("2/3 อัปโหลดตรงเข้า R2...");
+        let put;
+        try {
+          put = await fetch(session.presigned_put_url, { method: "PUT", headers: { "Content-Type": "image/png" }, body: file });
+        } catch (e) {
+          if (Date.now() >= Date.parse(session.expires_at)) {
+            throw Object.assign(new Error("เซสชันอัปโหลดหมดอายุ"), { code: "SESSION_EXPIRED" });
+          }
+          throw e;
+        }
+        if (!put.ok) {
+          throw Object.assign(new Error(`ส่งไฟล์เข้า R2 ไม่สำเร็จ (${put.status})`), { code: put.status === 403 ? "R2_LINK_REJECTED" : null });
+        }
+        report("3/3 ตรวจไฟล์และลงทะเบียนเข้า Beaver...");
+        await commitUpload(lastClientSha256);
+        return;
+      } catch (e) {
+        if (!ownerOrderId || attempt === 1 || !["SESSION_EXPIRED", "R2_LINK_REJECTED"].includes(e.code)) throw e;
+        report("กำลังออกลิงก์อัปโหลดใหม่ให้ใบงานเดิม…", "warn");
+      }
+    }
+  }
+
+  async function uploadSelected() {
     const file = fileInput.files?.[0];
     if (!file) { report("กรุณาเลือกไฟล์ก่อน", "bad"); return; }
     const isPngMimeOrExt = file.type === "image/png" || (!file.type && /\.png$/i.test(file.name)) || /\.png$/i.test(file.name);
     if (!isPngMimeOrExt) { report("ต้องเป็นไฟล์ PNG (.png)", "bad"); return; }
-    if (file.size < 1 || file.size > session.max_bytes) { report("ขนาดไฟล์เกินกำหนดหรือไม่ถูกต้อง", "bad"); return; }
-    if (Date.now() >= Date.parse(session.expires_at)) { report("ลิงก์หมดอายุแล้ว กรุณาขอลิงก์ใหม่", "bad"); return; }
+    if (file.size < 1 || file.size > (ownerOrderId ? maxBoardBytes : session.max_bytes)) { report("ขนาดไฟล์เกินกำหนดหรือไม่ถูกต้อง", "bad"); return; }
+    if (!ownerOrderId && Date.now() >= Date.parse(session.expires_at)) { report("ลิงก์หมดอายุแล้ว กรุณาขอลิงก์ใหม่", "bad"); return; }
     button.disabled = true;
+    fileInput.disabled = true;
     retryButton.hidden = true;
     try {
       report("1/3 คำนวณ SHA-256...");
       lastClientSha256 = await digestFile(file);
-      report("2/3 อัปโหลดตรงเข้า R2...");
-      const put = await fetch(session.presigned_put_url, {
-        method: "PUT",
-        headers: { "Content-Type": "image/png" },
-        body: file,
-      });
-      if (!put.ok) throw new Error(`ส่งไฟล์เข้า R2 ไม่สำเร็จ (${put.status})`);
-      report("3/3 ตรวจไฟล์และลงทะเบียนเข้า Beaver...");
-      await commitUpload(lastClientSha256);
+      await uploadFile(file);
     } catch (e) {
       report(e?.message || "อัปโหลดมีปัญหา โปรดลองใหม่", "bad");
       button.disabled = false;
+      fileInput.disabled = false;
     }
-  });
+  }
+  button.addEventListener("click", uploadSelected);
 
   retryButton.addEventListener("click", async () => {
     if (!session) return;
@@ -209,12 +268,16 @@
       report("กำลังลงทะเบียนเข้า Beaver ซ้ำ...");
       await commitUpload(lastClientSha256);
     } catch (e) {
+      if (ownerOrderId && e.code === "SESSION_EXPIRED" && fileInput.files?.[0]) {
+        await uploadSelected();
+        return;
+      }
       report(e?.message || "ลองลงทะเบียนซ้ำไม่สำเร็จ", "bad");
       retryButton.disabled = false;
     }
   });
 
-  fetchSession().catch((e) => {
+  (ownerOrderId ? loadOwnerOrder() : fetchSession()).catch((e) => {
     meta.textContent = "เปิดใบงานไม่สำเร็จ";
     report(e.message, "bad");
   });

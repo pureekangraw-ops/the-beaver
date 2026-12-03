@@ -40,12 +40,14 @@ const MiB = 1024 * 1024;
 const keyCache = new Map();
 const SESSION_PATH_RE = /^\/u\/(ups_[0-9a-f]{32})$/;
 const ORDER_PAGE_RE = /^\/o\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
+const OWNER_UPLOAD_PAGE_RE = /^\/o\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/upload$/;
 const ORDER_API_RE = /^\/api\/orders\/([^/]+)$/;
 const ORDER_SLOT_IMAGE_RE = /^\/api\/orders\/([^/]+)\/slots\/([^/]+)\/image$/;
 const ORDER_SLOT_UPDATE_RE = /^\/api\/orders\/([^/]+)\/slots\/([^/]+)$/;
 const ORDER_REVIEW_RE = /^\/api\/orders\/([^/]+)\/review$/;
 const ORDER_PACK_RE = /^\/api\/orders\/([^/]+)\/pack$/;
 const CREATE_SESSION_RE = /^\/api\/orders\/([^/]+)\/upload-sessions$/;
+const CREATE_OWNER_SESSION_RE = /^\/api\/orders\/([^/]+)\/owner-upload-sessions$/;
 const READ_SESSION_RE = /^\/api\/upload-sessions\/([^/]+)$/;
 const COMMIT_SESSION_RE = /^\/api\/orders\/([^/]+)\/upload-sessions\/([^/]+)\/commit$/;
 const RECONCILE_SESSION_RE = /^\/api\/operator\/upload-sessions\/([^/]+)\/reconcile$/;
@@ -145,6 +147,19 @@ export function createHandler({
     }
   }
 
+  function uploadPage(req, env) {
+    if (req.method !== "GET" && req.method !== "HEAD") return response(405);
+    const csp = env?.BEAVER_ALLOW_LOCALHOST_ORIGIN === "true" && env?.BEAVER_TEST_R2_ORIGIN
+      ? UPLOAD_CSP.replace("https://*.r2.cloudflarestorage.com", `https://*.r2.cloudflarestorage.com ${env.BEAVER_TEST_R2_ORIGIN}`)
+      : UPLOAD_CSP;
+    return response(200, req.method === "HEAD" ? null : pages["/upload.html"], "text/html; charset=utf-8", csp);
+  }
+
+  function studioPage(ownerAccess) {
+    const page = pages["/"];
+    return ownerAccess ? page.replace('data-owner-studio="false"', 'data-owner-studio="true"') : page;
+  }
+
   return async (req, env) => {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -174,6 +189,25 @@ export function createHandler({
       }
     }
 
+    const ownerUploadMatch = OWNER_UPLOAD_PAGE_RE.exec(path);
+    const ownerSessionMatch = CREATE_OWNER_SESSION_RE.exec(path);
+    if (ownerUploadMatch || ownerSessionMatch) {
+      if (!isStudioOrigin) return response(404);
+      const access = await verifyAccessJwt(req, env);
+      if (!access.ok) return response(access.status);
+      if (ownerUploadMatch) {
+        const auth = await authorizeOrderCaller({
+          request: req, env, orderId: ownerUploadMatch[1], verifyAccessJwt: async () => access,
+        });
+        return auth.ok ? uploadPage(req, env) : response(404);
+      }
+      if (req.method !== "POST") return response(405);
+      if (originHeader !== url.origin) return response(403);
+      const orderId = safeDecode(ownerSessionMatch[1]);
+      if (!orderId) return jsonResponse(400, { ok: false, error: "INVALID_ORDER_ID" });
+      return uploadRoutes.create(req, env, orderId, { privateUpload: true });
+    }
+
     // Upload session routes (token/capability protected; Access-enforced if on Access-only origin)
     const sessionPageMatch = SESSION_PATH_RE.exec(path);
     if (sessionPageMatch) {
@@ -181,36 +215,28 @@ export function createHandler({
         const access = await verifyAccessJwt(req, env);
         if (!access.ok) return response(access.status);
       }
-      if (req.method !== "GET" && req.method !== "HEAD") return response(405);
-      const uploadCsp = env?.BEAVER_ALLOW_LOCALHOST_ORIGIN === "true" && env?.BEAVER_TEST_R2_ORIGIN
-        ? UPLOAD_CSP.replace("https://*.r2.cloudflarestorage.com", `https://*.r2.cloudflarestorage.com ${env.BEAVER_TEST_R2_ORIGIN}`)
-        : UPLOAD_CSP;
-      return response(200, req.method === "HEAD" ? null : pages["/upload.html"], "text/html; charset=utf-8", uploadCsp);
+      return uploadPage(req, env);
     }
 
     const readSessionMatch = READ_SESSION_RE.exec(path);
     if (readSessionMatch) {
       if (req.method !== "GET") return response(405);
-      if (!allowPublicUploadRoutes) {
-        const access = await verifyAccessJwt(req, env);
-        if (!access.ok) return response(access.status);
-      }
+      const access = isStudioOrigin ? await verifyAccessJwt(req, env) : null;
+      if (!allowPublicUploadRoutes && !access?.ok) return response(access?.status ?? 401);
       const sid = safeDecode(readSessionMatch[1]);
       if (!sid) return jsonResponse(400, { ok: false, error: "INVALID_SESSION_ID" });
-      return uploadRoutes.read(req, env, sid);
+      return uploadRoutes.read(req, env, sid, { privateAccess: access?.ok === true });
     }
 
     const commitSessionMatch = COMMIT_SESSION_RE.exec(path);
     if (commitSessionMatch) {
       if (req.method !== "POST") return response(405);
-      if (!allowPublicUploadRoutes) {
-        const access = await verifyAccessJwt(req, env);
-        if (!access.ok) return response(access.status);
-      }
+      const access = isStudioOrigin ? await verifyAccessJwt(req, env) : null;
+      if (!allowPublicUploadRoutes && !access?.ok) return response(access?.status ?? 401);
       const orderId = safeDecode(commitSessionMatch[1]);
       const sid = safeDecode(commitSessionMatch[2]);
       if (!orderId || !sid) return jsonResponse(400, { ok: false, error: "INVALID_IDENTIFIERS" });
-      return uploadRoutes.commit(req, env, orderId, sid);
+      return uploadRoutes.commit(req, env, orderId, sid, { privateAccess: access?.ok === true });
     }
 
     const createSessionMatch = CREATE_SESSION_RE.exec(path);
@@ -275,12 +301,10 @@ export function createHandler({
     // Customer order review page /o/:order_id (loads shell; API calls below still require session/order token/Access)
     const orderPageMatch = ORDER_PAGE_RE.exec(path);
     if (orderPageMatch) {
-      if (!allowPublicUploadRoutes) {
-        const access = await verifyAccessJwt(req, env);
-        if (!access.ok) return response(access.status);
-      }
+      const access = isStudioOrigin ? await verifyAccessJwt(req, env) : null;
+      if (!allowPublicUploadRoutes && !access?.ok) return response(access?.status ?? 401);
       if (req.method !== "GET" && req.method !== "HEAD") return response(405);
-      return response(200, req.method === "HEAD" ? null : pages["/"], "text/html; charset=utf-8");
+      return response(200, req.method === "HEAD" ? null : studioPage(access?.ok), "text/html; charset=utf-8");
     }
 
     if (path === "/beaver-image.mjs" && allowPublicUploadRoutes) {
@@ -401,7 +425,7 @@ export function createHandler({
       if (req.method !== "GET" && req.method !== "HEAD") return response(405);
       return response(
         200,
-        req.method === "HEAD" ? null : pages[path],
+        req.method === "HEAD" ? null : path === "/" ? studioPage(true) : pages[path],
         path === "/" ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8"
       );
     }
