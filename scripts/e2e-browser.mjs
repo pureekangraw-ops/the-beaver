@@ -6,12 +6,16 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createHandler } from '../cloudflare/handler.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const MIGRATION_SQL = readFileSync(new URL('../cloudflare/migrations/001_beaver_upload_sessions.sql', import.meta.url), 'utf8');
 const OCTORD_TOKEN = 'e2e_octord_token';
+const ACCESS_ISSUER = 'https://access-fixture.example.test';
+const ACCESS_AUDIENCE = 'beaver-studio-fixture';
+const OWNER_EMAIL = 'owner@example.test';
 
 class SqliteD1Adapter {
   constructor() {
@@ -100,19 +104,36 @@ const engine = { ...eng, ...core, ...crop };
 
 const bucket = new MemoryR2();
 const db = new SqliteD1Adapter();
+const { publicKey, privateKey } = await generateKeyPair('RS256');
+const keySet = createLocalJWKSet({ keys: [{ ...await exportJWK(publicKey), kid: 'browser-fixture' }] });
+const accessToken = (email) => new SignJWT({ email })
+  .setProtectedHeader({ alg: 'RS256', kid: 'browser-fixture' })
+  .setIssuer(ACCESS_ISSUER).setAudience(ACCESS_AUDIENCE).setExpirationTime('5m').sign(privateKey);
 
 let appOrigin;
+let studioOrigin;
 let r2Origin;
+let now = Date.now();
+let expiredOwnerKey;
 
 // 1. Local R2 CORS PUT server (simulates *.r2.cloudflarestorage.com presigned PUT)
 const r2Server = createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', appOrigin);
+  if ([appOrigin, studioOrigin].includes(req.headers.origin)) {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+  }
   res.setHeader('Access-Control-Allow-Methods', 'PUT');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Expose-Headers', 'ETag');
   if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
   if (req.method === 'PUT') {
     const key = decodeURIComponent(new URL(req.url, r2Origin).pathname.slice(1));
+    if (key.startsWith('staging/_owner/') && !expiredOwnerKey) {
+      expiredOwnerKey = key;
+      now += 900_001;
+      req.resume();
+      res.writeHead(403).end();
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     await bucket.put(key, Buffer.concat(chunks));
@@ -134,8 +155,8 @@ const pages = {
 };
 
 let handlerRef;
-const appServer = createServer(async (req, res) => {
-  const url = new URL(req.url, appOrigin);
+async function serveApp(req, res, origin) {
+  const url = new URL(req.url, origin);
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -145,12 +166,15 @@ const appServer = createServer(async (req, res) => {
     ...(body && !['GET', 'HEAD'].includes(req.method) ? { body } : {}),
   });
   const env = {
-    BEAVER_WEB_ORIGIN: appOrigin,
+    BEAVER_WEB_ORIGIN: studioOrigin,
     BEAVER_UPLOAD_ORIGIN: appOrigin,
     BEAVER_PUBLIC_UPLOAD_ENABLED: 'true',
     BEAVER_ALLOW_LOCALHOST_ORIGIN: 'true',
     BEAVER_TEST_R2_ORIGIN: r2Origin,
     BEAVER_OCTORD_TOKEN: OCTORD_TOKEN,
+    BEAVER_ACCESS_ISSUER: ACCESS_ISSUER,
+    BEAVER_ACCESS_AUD: ACCESS_AUDIENCE,
+    BEAVER_ALLOWED_EMAIL: OWNER_EMAIL,
     BEAVER_GUEST_UPLOAD_ENABLED: 'true',
     BEAVER_GUEST_SITE_KEY: 'e2e-public-key',
     BEAVER_GUEST_TURNSTILE_SECRET: 'e2e-guest-secret',
@@ -160,17 +184,23 @@ const appServer = createServer(async (req, res) => {
   const webRes = await handlerRef(webReq, env);
   res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
   res.end(Buffer.from(await webRes.arrayBuffer()));
-});
+}
+const appServer = createServer((req, res) => serveApp(req, res, appOrigin));
+const studioServer = createServer((req, res) => serveApp(req, res, studioOrigin));
 
 handlerRef = createHandler({
   pages,
   engine,
+  testKey: keySet,
+  clock: () => now,
   verifyGuestChallenge: async ({token}) => token === 'browser-test-verified',
   signPutUrl: async (_env, { key }) => `${r2Origin}/${key.split('/').map(encodeURIComponent).join('/')}?X-Amz-Signature=e2e`,
 });
 
 await new Promise((r) => appServer.listen(0, '127.0.0.1', r));
 appOrigin = `http://127.0.0.1:${appServer.address().port}`;
+await new Promise((r) => studioServer.listen(0, '127.0.0.1', r));
+studioOrigin = `http://127.0.0.1:${studioServer.address().port}`;
 
 const workDir = await mkdtemp(join(tmpdir(), 'beaver-e2e-'));
 const rgba = new Uint8Array(400 * 400 * 4);
@@ -311,8 +341,75 @@ async function runGuestFlow() {
   }
 }
 
+async function runOwnerFlow() {
+  const token = await accessToken(OWNER_EMAIL);
+  const auth = { 'Cf-Access-Jwt-Assertion': token };
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  try {
+    // Model what Cloudflare Access forwards to the protected hostname only.
+    await context.route(url => url.origin === studioOrigin, route => route.continue({
+      headers: { ...route.request().headers(), ...auth },
+    }));
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(studioOrigin, { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'สร้างใบงานและส่ง PNG', exact: true }).click();
+    await page.locator('#upload').waitFor({ state: 'visible' });
+    const stableUrl = page.url();
+    const path = new URL(stableUrl).pathname;
+    const match = /^\/o\/([^/]+)\/upload$/.exec(path);
+    assert.ok(match, 'opened the stable upload page from Studio');
+    const orderId = match[1];
+    assert.equal(new URL(stableUrl).hash, '');
+    const orderSessions = async () => (await db.prepare(
+      'SELECT session_id, staging_key, status, expires_at_ms FROM beaver_upload_sessions WHERE order_id = ? ORDER BY created_at_ms',
+    ).bind(orderId).all()).results;
+    assert.deepEqual(await orderSessions(), [], 'opening the page does not create an upload session');
+
+    assert.equal((await fetch(stableUrl)).status, 401);
+    const wrongAccount = await accessToken('someone-else@example.test');
+    assert.equal((await fetch(stableUrl, { headers: { 'Cf-Access-Jwt-Assertion': wrongAccount } })).status, 403);
+    assert.equal((await fetch(appOrigin + path, { headers: auth })).status, 404);
+
+    await page.locator('#file').setInputFiles(boardPngPath);
+    await page.locator('#upload').click();
+    await page.waitForFunction(() => document.querySelector('#status')?.textContent.includes('ตรวจผ่านและรับเข้าใบงานเรียบร้อยแล้ว'));
+    assert.equal(page.url(), stableUrl);
+    assert.match(await page.locator('#status').textContent(), /bvr_[0-9a-f]{32}/);
+    const records = await orderSessions();
+    assert.equal(records.length, 2);
+    const [expired, accepted] = records;
+    assert.equal(expired.staging_key, expiredOwnerKey);
+    assert.ok(expired.expires_at_ms < now);
+    assert.equal(accepted.status, 'REGISTERED');
+    assert.deepEqual(
+      bucket.objects.get(`accepted/${orderId}/${accepted.session_id}.png`).bytes,
+      new Uint8Array(readFileSync(boardPngPath)),
+    );
+    assert.equal((await fetch(`${appOrigin}/api/upload-sessions/${accepted.session_id}`)).status, 410);
+    assert.equal((await fetch(`${appOrigin}/api/orders/${orderId}`, {
+      headers: { 'X-Beaver-Session-Id': accepted.session_id },
+    })).status, 403);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const preview = page.locator('#open-preview');
+    await preview.waitFor({ state: 'visible' });
+    assert.equal(await preview.getAttribute('href'), `/o/${orderId}`);
+    await preview.click();
+    await page.locator('#tray .slot').first().waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#tray .slot').count(), 18);
+    assert.equal(await page.locator('#owner-upload-resume').getAttribute('href'), path);
+    assert.deepEqual(errors, []);
+    console.log('Owner browser E2E passed: signed test identity, anonymous and wrong-account denial, expiry recovery, exact PNG bytes, receipt, same order URL and 18-slot preview');
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   await runGuestFlow();
+  await runOwnerFlow();
   await runViewportFlow('desktop', { width: 1280, height: 800 });
   await runViewportFlow('mobile', { width: 390, height: 844 });
 
@@ -341,6 +438,7 @@ try {
 } finally {
   await browser.close();
   await new Promise((r) => appServer.close(r));
+  await new Promise((r) => studioServer.close(r));
   await new Promise((r) => r2Server.close(r));
   await rm(workDir, { recursive: true, force: true });
 }
